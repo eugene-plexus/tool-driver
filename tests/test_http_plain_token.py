@@ -167,20 +167,30 @@ def test_the_remote_mcp_client_keeps_its_own_guarded_transport() -> None:
     assert not isinstance(client._transport, _http.MachineTransport)
 
 
-async def test_dotted_name_plain_http_token_is_refused_on_egress_and_client_for() -> None:
+async def test_dotted_name_plain_http_token_is_refused_on_egress_and_client_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """specs#137: a dotted hostname such as `http://nas.lan:8080` must not carry
-    an Eugene token in clear through `client_for` or `egress_client`, and the
-    refusal tells the operator what works for an outside service."""
+    an Eugene token in clear through `client_for` or `egress_client`, while
+    still preserving `HTTPS_PROXY` mounts."""
     _install(_table())
+    monkeypatch.setenv("HTTPS_PROXY", "http://corp.proxy:3128")
+    with_proxy = _http.egress_client(timeout=5)
+    try:
+        assert with_proxy.trust_env is True
+        assert with_proxy._mounts, "egress client lost the user's proxy"
+    finally:
+        await with_proxy.aclose()
+
     sent: list[httpx.Request] = []
 
     def answer(request: httpx.Request) -> httpx.Response:
         sent.append(request)
         return httpx.Response(200, text="ok")
 
-    async with _http.client_for("http://nas.lan:8080/v1", timeout=5) as client:
-        assert isinstance(client._transport, _http.EgressTokenGuardTransport)
-        client._transport._inner = httpx.MockTransport(answer)  # type: ignore[assignment]
+    async with _http.client_for(
+        "http://nas.lan:8080/v1", timeout=5, transport=httpx.MockTransport(answer)
+    ) as client:
         with pytest.raises(_http.MachineRefused) as caught:
             await client.get(
                 "http://nas.lan:8080/v1/models",
@@ -191,9 +201,9 @@ async def test_dotted_name_plain_http_token_is_refused_on_egress_and_client_for(
     assert "not an Eugene token" in str(caught.value)
 
     # Non-Eugene keys on plain HTTP to a dotted host still work as before.
-    async with _http.client_for("http://nas.lan:8080/v1", timeout=5) as client:
-        assert isinstance(client._transport, _http.EgressTokenGuardTransport)
-        client._transport._inner = httpx.MockTransport(answer)  # type: ignore[assignment]
+    async with _http.client_for(
+        "http://nas.lan:8080/v1", timeout=5, transport=httpx.MockTransport(answer)
+    ) as client:
         await client.get(
             "http://nas.lan:8080/v1/models",
             headers={"Authorization": "Bearer sk-not-eugene"},
