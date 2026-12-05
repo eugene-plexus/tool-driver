@@ -165,3 +165,37 @@ def test_the_remote_mcp_client_keeps_its_own_guarded_transport() -> None:
     remote = RemoteMcp()
     client = remote._client("public", "https")
     assert not isinstance(client._transport, _http.MachineTransport)
+
+
+async def test_dotted_name_plain_http_token_is_refused_on_egress_and_client_for() -> None:
+    """specs#137: a dotted hostname such as `http://nas.lan:8080` must not carry
+    an Eugene token in clear through `client_for` or `egress_client`, and the
+    refusal tells the operator what works for an outside service."""
+    _install(_table())
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, text="ok")
+
+    async with _http.client_for("http://nas.lan:8080/v1", timeout=5) as client:
+        assert isinstance(client._transport, _http.EgressTokenGuardTransport)
+        client._transport._inner = httpx.MockTransport(answer)  # type: ignore[assignment]
+        with pytest.raises(_http.MachineRefused) as caught:
+            await client.get(
+                "http://nas.lan:8080/v1/models",
+                headers={"Authorization": "Bearer " + _token("ep-client+jwt")},
+            )
+    assert sent == []
+    assert "https://" in str(caught.value)
+    assert "not an Eugene token" in str(caught.value)
+
+    # Non-Eugene keys on plain HTTP to a dotted host still work as before.
+    async with _http.client_for("http://nas.lan:8080/v1", timeout=5) as client:
+        assert isinstance(client._transport, _http.EgressTokenGuardTransport)
+        client._transport._inner = httpx.MockTransport(answer)  # type: ignore[assignment]
+        await client.get(
+            "http://nas.lan:8080/v1/models",
+            headers={"Authorization": "Bearer sk-not-eugene"},
+        )
+    assert len(sent) == 1

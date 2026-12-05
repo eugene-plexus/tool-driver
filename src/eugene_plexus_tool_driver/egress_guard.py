@@ -1,51 +1,18 @@
-"""Where a remote MCP call may connect (row 59b, call R59-MCP).
+"""Shared SSRF / egress address guard (row 59b, TD-1, TD-4).
 
-An API client names the MCP server on its Responses request, so this
-process dials an address a stranger chose, from wherever the hub sits:
-beside the owner's NAS, router admin page and cloud metadata service.
-This module is the one rule about that, applied to **every connection**
-an MCP client makes, a redirect's included:
+Resolves a hostname **once**, classifies **every** returned IP address, and
+connects to a checked IP literal so DNS rebinding cannot point a second lookup
+at loopback, cloud metadata, or an internal service.
 
-1. The host is resolved **once**, here.
-2. **Every** address it resolves to is classified, and one the reach does
-   not allow refuses the whole connection: a name that answers a public
-   address and a private one is not half allowed.
-3. The connection goes to an address that was checked, as a literal, so
-   nothing resolves the name a second time. DNS rebinding (a first answer
-   that passes, a second that points inside) has no second answer to use.
-   TLS still checks the certificate against the name: httpcore hands the
-   original host to `start_tls` as the server name.
-
-The classes, measured against Python 3.12's `ipaddress` (whose `is_global`
-alone is not a safe predicate: it is True for `224.0.0.1`, `ff02::1`,
-`fec0::1` and `64:ff9b::7f00:1`, NAT64's form of 127.0.0.1):
-
-* `NEVER`: the unspecified address, link-local (169.254.0.0/16 and
-  fe80::/10, where cloud metadata services listen), multicast, reserved
-  ranges (240.0.0.0/4, the broadcast address, IPv4-compatible IPv6),
-  and the metadata addresses outside link-local (Alibaba's
-  100.100.100.200, AWS's fd00:ec2::254). Refused under every reach.
-* `LOOPBACK`: this machine. Refused under every reach too: this install's
-  own services listen there, and some of them trust a loopback caller.
-* `NETWORK`: the owner's network -- RFC 1918, unique-local and site-local
-  IPv6, the carrier range 100.64.0.0/10 (where a tailnet lives), and the
-  other ranges `is_global` says are not on the internet.
-* `GLOBAL`: the internet.
-
-An IPv6 address that carries an IPv4 one is judged by that IPv4 address
-too, and by the stricter of the two: IPv4-mapped (`::ffff:a.b.c.d`, which a
-dual-stack socket sends to `a.b.c.d`), NAT64 (`64:ff9b::/96`), 6to4
-(`2002::/16`) and Teredo's client address.
-
-`internet` (the default) allows `GLOBAL`; `network` allows `GLOBAL` and
-`NETWORK` over https, and `NETWORK` only over plain http.
+Used across `tool-driver` (remote MCP), `control` (alert webhooks with optional
+`allowLanWebhooks`), and `workbench` (memory servers).
 """
 
 from __future__ import annotations
 
 import ipaddress
 import socket
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from typing import Any
 
 import anyio
@@ -62,8 +29,15 @@ _METADATA = (
 )
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
-#: What a reach allows, by scheme. `internet` has no `http` entry: a plain
-#: request to the internet would carry the caller's credential in the clear.
+#: Eugene's default component ports (standard, tool-driver, and container +200).
+#: Refused on private-network addresses so an SSRF cannot pivot to a peer's
+#: local component even when private LAN reach is enabled.
+EUGENE_DEFAULT_PORTS: frozenset[int] = frozenset(
+    {8079, 8080, 8081, 8082, 8083, 8190, 8279, 8280, 8281, 8282, 8283}
+)
+
+#: What a reach allows, by scheme. `internet` has no `http` entry by default:
+#: a plain request to the internet would carry a caller's credential in clear.
 ALLOWED: dict[tuple[str, str], frozenset[int]] = {
     ("internet", "https"): frozenset({GLOBAL}),
     ("network", "https"): frozenset({GLOBAL, NETWORK}),
@@ -116,7 +90,6 @@ def classify(address: IPAddress) -> tuple[int, str]:
     if isinstance(address, ipaddress.IPv6Address):
         mapped = address.ipv4_mapped
         if mapped is not None:
-            # A dual-stack socket sends this to the IPv4 address itself.
             kind, words = _plain_kind(mapped)
             return kind, f"{words} (it is {mapped}, written as IPv6)"
         packed = int(address)
@@ -135,22 +108,41 @@ def classify(address: IPAddress) -> tuple[int, str]:
     return _plain_kind(address)
 
 
-def refusal(address: IPAddress, reach: str, scheme: str) -> str | None:
+def refusal(
+    address: IPAddress,
+    reach: str,
+    scheme: str,
+    *,
+    port: int | None = None,
+    blocked_ports: Collection[int] = (),
+    allow_public_http: bool = False,
+    purpose: str = "a remote MCP server",
+    network_setting: str = "the owner's Remote MCP setting",
+) -> str | None:
     """Why `reach` may not connect to `address` over `scheme`, or None."""
     allowed = ALLOWED.get((reach, scheme))
     if allowed is None:
-        return f"{scheme} is not allowed under the reach {reach!r}"
+        if allow_public_http and scheme == "http" and reach == "internet":
+            allowed = frozenset({GLOBAL})
+        else:
+            return f"{scheme} is not allowed under the reach {reach!r}"
+    elif allow_public_http and scheme == "http" and reach == "network":
+        allowed = frozenset({GLOBAL, NETWORK})
     kind, words = classify(address)
+    if kind in (NEVER, LOOPBACK):
+        return f"{address} is {words}, and {purpose} is never reached there"
+    if kind == NETWORK and port is not None and port in blocked_ports:
+        return (
+            f"{address}:{port} uses a reserved Eugene Plexus port on a private network, "
+            f"and {purpose} is never reached there"
+        )
     if kind in allowed:
         return None
-    if kind in (NEVER, LOOPBACK):
-        return f"{address} is {words}, and a remote MCP server is never reached there"
     if kind == NETWORK:
         return (
-            f"{address} is {words}, and this install lets API clients reach MCP servers on "
-            "the internet only (the owner's Remote MCP setting)"
+            f"{address} is {words}, and this install allows {purpose} on the internet only "
+            f"({network_setting})"
         )
-    # GLOBAL refused: plain http under `network` reach.
     return (
         f"{address} is {words}, and plain http is allowed only to addresses on this "
         "network: use https"
@@ -175,14 +167,41 @@ async def resolve(host: str, port: int) -> list[IPAddress]:
     return found
 
 
-class GuardedBackend(httpcore.AsyncNetworkBackend):
-    """httpcore's network backend, with the check before every connection.
+def check_addresses(
+    host: str,
+    addresses: Iterable[IPAddress],
+    reach: str,
+    scheme: str,
+    *,
+    port: int | None = None,
+    blocked_ports: Collection[int] = (),
+    allow_public_http: bool = False,
+    purpose: str = "a remote MCP server",
+    network_setting: str = "the owner's Remote MCP setting",
+) -> list[IPAddress]:
+    """`addresses`, if every one is allowed; else `AddressRefused` naming one."""
+    kept = list(addresses)
+    if not kept:
+        raise httpcore.ConnectError(f"{host} resolved to no address")
+    for address in kept:
+        why = refusal(
+            address,
+            reach,
+            scheme,
+            port=port,
+            blocked_ports=blocked_ports,
+            allow_public_http=allow_public_http,
+            purpose=purpose,
+            network_setting=network_setting,
+        )
+        if why is not None:
+            named = "" if host.strip("[]") == str(address) else f"{host} resolves to {address}: "
+            raise AddressRefused(f"{named}{why}")
+    return kept
 
-    One per (reach, scheme): a connection pool keyed by origin must never
-    hand a connection checked under one rule to a request under another.
-    `resolver` and `inner` are the test seams: a name answered as a test
-    says, and a connector that records the literal it was given.
-    """
+
+class GuardedBackend(httpcore.AsyncNetworkBackend):
+    """httpcore's network backend, with the check before every connection."""
 
     def __init__(
         self,
@@ -191,10 +210,18 @@ class GuardedBackend(httpcore.AsyncNetworkBackend):
         *,
         resolver: Resolver | None = None,
         inner: httpcore.AsyncNetworkBackend | None = None,
+        blocked_ports: Collection[int] = (),
+        allow_public_http: bool = False,
+        purpose: str = "a remote MCP server",
+        network_setting: str = "the owner's Remote MCP setting",
     ) -> None:
         self.reach, self.scheme = reach, scheme
         self._resolve = resolver or resolve
         self._inner = inner or httpcore.AnyIOBackend()
+        self._blocked_ports = frozenset(blocked_ports)
+        self._allow_public_http = allow_public_http
+        self._purpose = purpose
+        self._network_setting = network_setting
 
     async def _addresses(self, host: str, port: int, seconds: float | None) -> list[IPAddress]:
         try:
@@ -205,19 +232,20 @@ class GuardedBackend(httpcore.AsyncNetworkBackend):
         except OSError as exc:
             raise httpcore.ConnectError(f"{host} did not resolve ({exc.strerror or exc})") from None
 
-    def checked(self, host: str, addresses: Iterable[IPAddress]) -> list[IPAddress]:
-        """`addresses`, if every one is allowed; else `AddressRefused` naming one."""
-        kept = list(addresses)
-        if not kept:
-            raise httpcore.ConnectError(f"{host} resolved to no address")
-        for address in kept:
-            why = refusal(address, self.reach, self.scheme)
-            if why is not None:
-                named = (
-                    "" if host.strip("[]") == str(address) else f"{host} resolves to {address}: "
-                )
-                raise AddressRefused(f"{named}{why}")
-        return kept
+    def checked(
+        self, host: str, addresses: Iterable[IPAddress], *, port: int | None = None
+    ) -> list[IPAddress]:
+        return check_addresses(
+            host,
+            addresses,
+            self.reach,
+            self.scheme,
+            port=port,
+            blocked_ports=self._blocked_ports,
+            allow_public_http=self._allow_public_http,
+            purpose=self._purpose,
+            network_setting=self._network_setting,
+        )
 
     async def connect_tcp(
         self,
@@ -227,11 +255,10 @@ class GuardedBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
-        addresses = self.checked(host, await self._addresses(host, port, timeout))
+        addresses = self.checked(host, await self._addresses(host, port, timeout), port=port)
         last: Exception | None = None
         for address in addresses:
             try:
-                # A literal: nothing below this line looks the name up again.
                 return await self._inner.connect_tcp(
                     str(address), port, timeout, local_address, socket_options
                 )
@@ -246,7 +273,7 @@ class GuardedBackend(httpcore.AsyncNetworkBackend):
         timeout: float | None = None,  # noqa: ASYNC109 - httpcore's interface
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
-        raise AddressRefused("a remote MCP server is never reached over a Unix socket")
+        raise AddressRefused(f"{self._purpose} is never reached over a Unix socket")
 
     async def sleep(self, seconds: float) -> None:
         await self._inner.sleep(seconds)
@@ -262,3 +289,22 @@ def refused_reason(exc: BaseException) -> str | None:
             return seen.reason
         seen = seen.__cause__ or seen.__context__
     return None
+
+
+__all__ = [
+    "ALLOWED",
+    "EUGENE_DEFAULT_PORTS",
+    "GLOBAL",
+    "LOOPBACK",
+    "NETWORK",
+    "NEVER",
+    "AddressRefused",
+    "GuardedBackend",
+    "IPAddress",
+    "Resolver",
+    "check_addresses",
+    "classify",
+    "refusal",
+    "refused_reason",
+    "resolve",
+]

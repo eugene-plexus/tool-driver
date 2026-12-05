@@ -10,13 +10,19 @@
       "sha256": "291d6e51414837e02dc776428d9952f1b181440c7f3b2a20ce88f0f6fcdbeb53"
     },
     "src/eugene_plexus_tool_driver/_http.py": {
-      "sha256": "e7c8ac16b56dfdc312da5712a106dd322c3b51d7151619064344e6c7362b46a9"
+      "sha256": "90c8fbc2cf2e990303fd9b448c5d79a22cd1b3f6eff75132fce148aaade3036a"
+    },
+    "src/eugene_plexus_tool_driver/_machine_transport.py": {
+      "sha256": "530c898d135a9964d18da4028ffda19fa84f09aedca8fee3be4448db89c90bda"
     },
     "src/eugene_plexus_tool_driver/_private_files.py": {
-      "sha256": "3df725975d582cb990e3ce0b7b2c6a971bf7adcbe6f8e710079713e3c589ae58"
+      "sha256": "a18ea335ca7e3de19c0dccf6aa76ce3d2fb17cf93e123a6800f33c030ade1988"
     },
     "src/eugene_plexus_tool_driver/body_limit.py": {
-      "sha256": "99f1503ae159cc1e138ea51cd54c55b5231a179758fe1a86099b2c798edc408c"
+      "sha256": "1d44d9e96ce35bdf23bc5b76b20bb299b1a2fc8b32a8acda3b6a315864dd5226"
+    },
+    "src/eugene_plexus_tool_driver/egress_guard.py": {
+      "sha256": "a304cbcc03244e775d222c98bf465b18095eb113bd5580c2768294efded399ab"
     },
     "src/eugene_plexus_tool_driver/security.py": {
       "sha256": "deda4bf520746046a6aab06a82e1b7e83b902cff748daf45c4d1df13299dd825"
